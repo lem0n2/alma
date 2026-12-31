@@ -10,7 +10,7 @@ import (
 
 // A chat's permission mode (X: @LockUrLep, GitHub #438): whether Alma's own
 // tools ask in this chat, as a coding agent's chat has it (hds_perm.go). It
-// is a row of the More menu; while the mode is not "Ask", its shield stands
+// is a row of the + menu; while the mode is not "Ask", its shield stands
 // in the composer's row as well, so a chat that asks for nothing says so.
 
 const cmpPermW = 236
@@ -30,11 +30,8 @@ func cmpPermDetail(mode string) string {
 
 // cmpPermMode is the mode of key's chat; "" is the next new chat's.
 func (a *App) cmpPermMode(key string) string {
-	if key == "" {
-		if a.cmp.permPending != "" {
-			return a.cmp.permPending
-		}
-		return herdr.PermissionModeAsk
+	if key == "" && a.cmp.permPending != "" {
+		return a.cmp.permPending
 	}
 	return a.cgModeOf(key)
 }
@@ -136,7 +133,7 @@ func (a *App) cmpPermAction(c *ui.Context, p *theme.Palette, key string, showLab
 				return
 			}
 			a.cmp.permPending = next
-			if next == herdr.PermissionModeAsk {
+			if next == a.cgModeOf("") {
 				a.cmp.permPending = ""
 			}
 		})
@@ -175,3 +172,5 @@ func cmpPermBody(c *ui.Context, p *theme.Palette, current string, onPick func(mo
 		}
 	})
 }
+
+const cmpPermDefaultPath = "security.defaultToolMode"

@@ -20,6 +20,10 @@ type sbState struct {
 	pers   sbPersonal               // sidebar_personal.go: Alma's own conversation, pinned on top
 	sz     ux28Snooze               // ux28_snooze.go: snoozed threads
 	bg     bgRunShelf               // ux_bg_runs.go: tucked metadata.personalRun sessions
+	// rowUnder: the chat being drawn stands under a group's header
+	// (sidebar_head.go), so its star takes the header's icon column.
+	rowUnder bool
+
 	foot   map[sbFootKey]*sbFootFit // sx_sidebar.go: the footers' pills, icons alone when they do not fit
 	footIn *sbFootFit
 	quota     quotaGlance     // quota_glance.go: what is left on each account, in the foot
@@ -28,10 +32,12 @@ type sbState struct {
 	inited    bool
 
 	toolGrants map[string]bool // chat_grants.go: chats with "Allow in This Chat" standing
-	// chat_grants.go: the chats' permission modes where one does not ask
-	// (nil: this server knows none), which chats' tools ask at all as far as
-	// asked, and a count of the changes made here.
+	// chat_grants.go: the permission modes of the chats with their own (nil:
+	// this server knows none), that of all others ("": this server has no
+	// such setting), which chats' tools ask at all as far as asked, and a
+	// count of the changes made here.
 	toolModes   map[string]string
+	toolDefault string
 	toolAsks    map[string]bool
 	toolModeGen int
 
@@ -127,6 +133,9 @@ type sbState struct {
 	wsDelPres  presence
 	wsMenu     *sbWsMenuState
 	wsMenuPres presence
+	undo       *sbUndoEntry
+	undoSeq    int
+	gtdArchive sbGtdArchiveConfirm
 	wsMenuLast sbWsMenuState
 
 	// Thread groups (sb_groups.go): collapsed group IDs, Simple mode items,

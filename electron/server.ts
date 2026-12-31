@@ -39,6 +39,7 @@ import { isStreamTerminationError } from './stream-termination';
 import { ANNOUNCED_NUDGE, announcedNextStep, MAX_ANNOUNCED_CONTINUES } from './announced-next-step';
 import { CompletionRecovery } from './completionRecovery';
 import {
+    deliverEndResource,
     mergeEndResources,
     parseThreadFileDelivery,
     prepareThreadFileResource,
@@ -388,6 +389,7 @@ import {
     type AcpLanguageModelLike,
     type AcpSessionResponseLike,
 } from './acp-session-model';
+import { codexEphemeral, isCronThread } from './codex-ephemeral';
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
@@ -582,7 +584,7 @@ import { embedderOf, fetchMagpieEmbedders, storedEmbeds } from './magpie-embedde
 import { applyGatewayModelHints, firstOfEachId, gatewayListHeaders, gatewayModelApiFormat, gatewayModelName, isMagpieProvider, resolveCustomApiFormat } from './gateway-model-hints';
 import { modelDisplayName } from './model-display-name';
 import { imagePromptOf } from './image-prompt';
-import { startGatewayLimitsRefresh } from './gateway-limits-refresh';
+import { magpieProviderChanged, startGatewayLimitsRefresh } from './gateway-limits-refresh';
 import { withInferredReasoningLevels } from './reasoning-levels';
 import { DEEPSEEK_REASONING_LEVELS, createDeepSeekLanguageModel } from './deepseek-language-model';
 import { withUniversalMultimodalInput } from './multimodal-input';
@@ -615,6 +617,7 @@ import { goToolAnalysisOn, useGoToolAnalysis } from './go-tool-analysis';
 import { goTitleOn, scheduleTitleInGo, useGoTitle } from './go-title';
 import { generateSlugInGo, useGoSlug } from './go-slug';
 import { createSnapshotInGo, useGoSnapshot } from './go-snapshot';
+import { notModified, rangeStands, validatorHeaders } from './file-validators';
 import { folderAnswers, silentFolderText } from './folder-answers';
 import { goBridgeFetch, useGoCallFrame } from './go-call-frame';
 import { NotifyingMap, logPluginGate, pluginsInTurn } from './go-turn-entry';
@@ -1271,7 +1274,7 @@ const InlineVideoExtensions: Record<string, string> = {
 };
 
 // Stream resilience constants
-const STREAM_INACTIVITY_TIMEOUT_MS = 60_000; // 60 seconds with no LLM streaming data → abort (paused during tool execution)
+const STREAM_INACTIVITY_TIMEOUT_MS = 60_000; // the base of the stream's idle limits (stream-idle-timeout.ts)
 // Whole-turn backstop while a tool runs with no stream output. Kept ABOVE the
 // per-tool wall-clock timeout in tools/toolHooks.ts (default 5 min) so a hung
 // tool fails into a model-readable error result (turn continues) BEFORE this
@@ -1374,6 +1377,24 @@ function userIsAtDesk(): boolean {
     }
 }
 
+/**
+ * What a notification of this conversation is titled: whoever answers in the
+ * personal agent's main one (Alma, or the name she was given), the
+ * conversation's own title everywhere else (X: @T_t__biu). Go's
+ * notificationTitle.
+ */
+function notificationTitle(threadId: string): string {
+    if (getPersonalAgent()?.mainThreadId() !== threadId) {
+        return databaseService.getThreadById(threadId)?.title?.trim() || 'Alma';
+    }
+    try {
+        const row = databaseService.getSqlite()?.prepare('SELECT name FROM bots WHERE is_default = 1 LIMIT 1').get() as { name?: string } | undefined;
+        return row?.name?.trim() || 'Alma';
+    } catch {
+        return 'Alma';
+    }
+}
+
 function firePhoneReplyNotification(threadId: string, title: string, body: string): void {
     if (!mobilePush || !mobilePush.hasDevices) return;
     if (userIsAtDesk()) return;
@@ -1384,8 +1405,7 @@ function firePhoneReplyNotification(threadId: string, title: string, body: strin
 function firePhoneQuestionNotification(threadId: string, requestId: string, header: string, question: string): void {
     if (!mobilePush || !mobilePush.hasDevices) return;
     if (userIsAtDesk()) return;
-    const thread = databaseService.getThreadById(threadId);
-    const title = thread?.title?.trim() || 'Alma';
+    const title = notificationTitle(threadId);
     const body = [header.trim(), question.trim()].filter(Boolean).join(' — ') || 'Alma has a question for you';
     const frame = mobilePush.notify({ threadId, title, body, kind: 'question', data: { requestId } });
     if (frame) console.info('[QuestionNotification] phone push queued', { threadId, requestId });
@@ -1477,8 +1497,7 @@ function fireBackgroundReplyNotification(threadId: string, messageStorageId: str
         // Alma restating the reply she just sent (personal main chat): the
         // clients hide it, so nobody is buzzed for it either.
         if (getPersonalAgent()?.repeatOf(threadId, messageStorageId)) return;
-        const thread = databaseService.getThreadById(threadId);
-        const title = thread?.title?.trim() || 'Alma';
+        const title = notificationTitle(threadId);
 
         // The phone: a reply that finished while nobody was at this Mac. The
         // same text as the desktop toast, delivered through the relay + APNs.
@@ -3260,7 +3279,7 @@ class StreamingDeltaTracker {
             }
 
             // Tool parts: compare input strings by length, state by identity
-            if (c.type?.startsWith?.('tool-') && p.type === c.type) {
+            if ((c.type?.startsWith?.('tool-') || c.type === 'dynamic-tool') && p.type === c.type) {
                 const prevInputLens = p.inputLens;
                 const currInput = c.input || {};
 
@@ -3540,11 +3559,6 @@ class StreamingDeltaTracker {
 
 // Global delta tracker instance
 const streamingDeltaTracker = new StreamingDeltaTracker();
-
-/** Check if a thread is a cron job thread (by metadata flag or legacy title prefix) */
-function isCronThread(t: { title: string; metadata: any }): boolean {
-    return !!(t.metadata as any)?.isCron || t.title.startsWith('⏰ Cron:');
-}
 
 /** Kept out of the thread list: cron runs the person never wrote in, and herdr follow-ups. */
 function isListHidden(t: { title: string; metadata: any }): boolean {
@@ -8266,7 +8280,7 @@ export class APIServer {
                         throw new ThreadFileDeliveryError(409, 'File delivery message is unavailable');
                     }
                     const updated = databaseService.updateMessageMetadata(messageId, {
-                        endResources: mergeEndResources(current.metadata?.endResources, [resource]),
+                        endResources: deliverEndResource(current.metadata?.endResources, resource),
                     });
                     if (!updated) throw new ThreadFileDeliveryError(409, 'File delivery message is unavailable');
                     this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updated));
@@ -11365,6 +11379,7 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             // Broadcast provider creation to all connected clients
             this.broadcastProviderSync('provider_created', newProvider);
+            magpieProviderChanged(newProvider);
 
             res.status(201).json(publicProvider(newProvider));
         } catch (error) {
@@ -11419,6 +11434,7 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             // Broadcast provider update to all connected clients
             this.broadcastProviderSync('provider_updated', updatedProvider);
+            magpieProviderChanged(updatedProvider);
 
             res.json(publicProvider(updatedProvider));
         } catch (error) {
@@ -12029,6 +12045,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                     authMethodId: shouldSkipAuth ? undefined : acpAuthMethodFor(acpCommand, provider.acpAuthMethodId),
                     // The turn's env, so this reuses the thread's agent instead of restarting it.
                     apiProviderEnv: withAcpUserEnv(acpAgentKeyEnv(acpCommand, provider.apiKey), provider.acpEnv),
+                    ephemeral: codexEphemeral(provider, threadId),
                 };
             };
 
@@ -12854,7 +12871,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                                     .filter((item): item is { id: string } => typeof item?.id === 'string' && item.id.length > 0)
                                     .map(async item => {
                                         // A model the gateway passes Responses through for goes on Responses (resolveCustomApiFormat).
-                                        const apiFormat = provider.apiFormat === 'anthropic' ? undefined : gatewayModelApiFormat(item);
+                                        const apiFormat = provider.apiFormat === 'anthropic' ? undefined : gatewayModelApiFormat(item, { magpie: isMagpieProvider(provider) });
                                         return {
                                             id: item.id,
                                             name: gatewayModelName(item, item.id),
@@ -13764,6 +13781,7 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             // Broadcast provider update to all connected clients
             this.broadcastProviderSync('provider_updated', updatedProvider);
+            magpieProviderChanged(updatedProvider);
 
             res.json(publicProvider(updatedProvider));
         } catch (error) {
@@ -13977,6 +13995,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             cwd: workspacePath || process.cwd(),
             agent: { command: provider.acpCommand, args: provider.acpArgs || [] },
             additionalDirectories: workspacePath ? additionalPathsForWorkspacePath(workspacePath) : undefined,
+            ephemeral: codexEphemeral(provider, threadId),
             mcpServers,
             authMethodId: keyed.authMethodId,
             apiProviderEnv: keyed.env,
@@ -17682,9 +17701,16 @@ Write it in the same language as the user's message (or the agent's reply if the
         // synchronous — finalizeTurn broadcasts generation_completed right
         // after, and the next send must find the indicator — so it is not
         // Go's (server-go/PLAN.md, compaction).
-        databaseService.writeTransaction(() =>
+        const persisted = databaseService.writeTransaction(() =>
             this.persistLiveCompactionRows(threadId, bubbleDbId, earlierBubbleIds, live, historyUiIds, turnStartedAtMs)
         );
+        if (persisted) {
+            for (const dbId of persisted.compactedDbIds) {
+                const updated = databaseService.getMessageById(dbId);
+                if (updated) this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updated));
+            }
+            this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(persisted.indicatorDbMsg));
+        }
     }
 
     private persistLiveCompactionRows(
@@ -17694,11 +17720,11 @@ Write it in the same language as the user's message (or the agent's reply if the
         live: LiveTurnCompaction,
         historyUiIds: string[],
         turnStartedAtMs: number
-    ): void {
+    ): { compactedDbIds: string[]; indicatorDbMsg: ChatMessage } | null {
         const bubble = databaseService.getMessageById(bubbleDbId);
         if (!bubble) {
             console.warn(`[AutoCompact] Live compaction not persisted: bubble ${bubbleDbId} not found`);
-            return;
+            return null;
         }
         // A bubble steered away from before it had anything to keep has no row.
         const turnBubbles = [...earlierBubbleIds.filter(id => id !== bubbleDbId), bubbleDbId].flatMap(id => {
@@ -17711,7 +17737,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             console.warn(
                 `[AutoCompact] Live compaction not persisted: kept-tail anchor ${live.anchorToolCallId ?? '(none)'} is not in bubble ${bubbleDbId} and step ${live.keepFromStep} is past its ${steps} steps`
             );
-            return;
+            return null;
         }
         const { id: keptDbId, parts } = turnBubbles[tail.bubble];
         const keepFromPart = tail.part;
@@ -17740,10 +17766,6 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (keepFromPart > 0) {
             databaseService.updateMessageMetadata(keptDbId, { compactedPartsBefore: keepFromPart });
             compactedDbIds.push(keptDbId);
-        }
-        for (const dbId of compactedDbIds) {
-            const updated = databaseService.getMessageById(dbId);
-            if (updated) this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updated));
         }
 
         const compactedMessageCount = compactedDbIds.length;
@@ -17775,11 +17797,11 @@ Write it in the same language as the user's message (or the agent's reply if the
                 },
             }
         );
-        this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicatorDbMsg));
         console.log(
             `[AutoCompact] Persisted live compaction at turn end: ${compactedDbIds.length - (keepFromPart > 0 ? 1 : 0)} rows marked, bubble ${keptDbId} keeps parts from ${keepFromPart}/${parts.length}. ` +
                 `Tokens: ${live.originalTokens} -> ${live.compactedTokens}`
         );
+        return { compactedDbIds, indicatorDbMsg };
     }
 
     /**
@@ -20368,12 +20390,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         const isImageGenModel = !!modelId && (modelId.includes('nano-banana') || IMAGEN_MODEL_NAME_RE.test(modelId));
         const thread = databaseService.getThreadById(turn.threadId);
         const isCronJob = thread ? isCronThread(thread) : false;
-        const autoStreamTimeout = autoStreamIdleTimeoutMs(STREAM_INACTIVITY_TIMEOUT_MS, {
-            cron: isCronJob,
-            imageGen: isImageGenModel,
-            reasoning: prepared.modelSupportsReasoning,
-            acp: prepared.provider?.type === 'acp',
-        });
+        const autoStreamTimeout = autoStreamIdleTimeoutMs(STREAM_INACTIVITY_TIMEOUT_MS, { cron: isCronJob });
         const userIdleTimeout = getNetworkSettings().streamIdleTimeout;
         const streamTimeoutMs =
             userIdleTimeout > 0 ? (isCronJob || isImageGenModel ? Math.max(userIdleTimeout, autoStreamTimeout) : userIdleTimeout) : autoStreamTimeout;
@@ -22953,7 +22970,10 @@ Write it in the same language as the user's message (or the agent's reply if the
             reply(
                 JSON.stringify({
                     type: 'error',
-                    data: { error: error instanceof Error ? error.message : String(error) },
+                    data: {
+                        ...(claimThreadId ? { threadId: claimThreadId } : {}),
+                        error: error instanceof Error ? error.message : String(error),
+                    },
                     timestamp: new Date().toISOString(),
                 })
             );
@@ -28724,7 +28744,10 @@ ${memoryList}`;
         // (the next send would then silently use it). Ephemeral switches (image gen) excepted.
         const once = opts?.ephemeralModel || opts?.standInModel;
         databaseService.updateThread(threadId, { isGenerating: true, ...(once ? {} : { model }) });
-        this.broadcastThreadSync('thread_generating', { id: threadId, isGenerating: true, model, ...(once ? { ephemeralModel: true } : {}) });
+        // A retry names the reply it replaces: the row stays in the thread until the
+        // new one is written, and every client takes it off the screen from here on.
+        const replaces = opts?.retryOfMessageId ? { replacesMessageId: opts.retryOfMessageId } : {};
+        this.broadcastThreadSync('thread_generating', { id: threadId, isGenerating: true, model, ...(once ? { ephemeralModel: true } : {}), ...replaces });
 
         // Get the thread's workspace for tool execution context
         const thread = databaseService.getThreadById(threadId);
@@ -30604,6 +30627,7 @@ ${memoryList}`;
                 isGenerating: true,
                 model,
                 ...(once ? { ephemeralModel: true } : {}),
+                ...(opts?.retryOfMessageId ? { replacesMessageId: opts.retryOfMessageId } : {}),
             });
         };
         if (!presendInGo) markGenerating();
@@ -32796,7 +32820,6 @@ ${memoryList}`;
             uiMessagesForCompaction,
             turnVisionInput,
             modelMessages,
-            modelSupportsReasoning,
             modelServiceTiers,
             providerOptions,
             usesNativeContextManagement,
@@ -33610,35 +33633,22 @@ ${memoryList}`;
             // channel; consumed by the deferred background notification.
             let almaNotificationOverview: string | undefined;
 
-            // Wrap message stream with inactivity timeout to detect hung streams
-            // Use longer timeout for image generation models (nano-banana etc.) since they have large gaps between chunks
+            // Wrap message stream with inactivity timeout to detect hung streams:
+            // 240s, 300s for a cron job (stream-idle-timeout.ts). Models think in
+            // SILENCE: providers that don't stream reasoning deltas (Grok 4.x via
+            // the OAuth plugin, some OpenAI-compat gateways) send NOTHING on the
+            // wire for minutes — no chunks, and on plugin transports not even
+            // keep-alive bytes for the SSE-activity feed. A 60s watchdog read that
+            // as a dead stream and killed legitimate turns.
             const isImageGenModel = !!modelId && (modelId.includes('nano-banana') || IMAGEN_MODEL_NAME_RE.test(modelId));
             const threadForTimeout = databaseService.getThreadById(threadId);
             const isCronJob = threadForTimeout ? isCronThread(threadForTimeout) : false;
-            // Cron jobs use tools heavily (web search, bash, etc.) — give 5 min timeout.
-            // Image gen models have large gaps between chunks — 3x timeout.
-            // Reasoning models think in SILENCE: providers that don't stream
-            // reasoning deltas (Grok 4.x via the OAuth plugin, some OpenAI-compat
-            // gateways) send NOTHING on the wire for minutes — no chunks, and on
-            // plugin transports not even keep-alive bytes for the SSE-activity
-            // feed. The 60s watchdog read that as a dead stream and killed
-            // legitimate turns ("inactivity_timeout, 0 steps/0 tokens at 60-150s",
-            // or an abort mid-turn after dozens of tool calls when one step's
-            // thinking ran long). 4x for them.
-            // 300s cron, 180s image gen, 240s reasoning or an ACP agent, 60s text
-            const autoStreamTimeout = autoStreamIdleTimeoutMs(STREAM_INACTIVITY_TIMEOUT_MS, {
-                cron: isCronJob,
-                imageGen: isImageGenModel,
-                reasoning: modelSupportsReasoning,
-                acp: provider?.type === 'acp',
-            });
-            // Settings → Network → "Stream idle timeout" overrides the
-            // tiers when set (0 = auto). The tiers guess from the model
-            // id; a user on a slow self-hosted or gateway'd model knows
-            // better, and before this knob existed their only way out
-            // of "Stream timed out" was to give up. A cron/image tier
-            // longer than the user's value still wins — they asked for
-            // patience, not for less of it.
+            const autoStreamTimeout = autoStreamIdleTimeoutMs(STREAM_INACTIVITY_TIMEOUT_MS, { cron: isCronJob });
+            // Settings → Network → "Stream idle timeout" overrides it when
+            // set (0 = auto): a user on a slow self-hosted or gateway'd
+            // model knows better. For a cron job or an image model the
+            // longer of the two holds — they asked for patience, not for
+            // less of it.
             const userIdleTimeout = getNetworkSettings().streamIdleTimeout;
             const streamTimeout =
                 userIdleTimeout > 0 ? (isCronJob || isImageGenModel ? Math.max(userIdleTimeout, autoStreamTimeout) : userIdleTimeout) : autoStreamTimeout;
@@ -40252,7 +40262,8 @@ ${memoryList}`;
                     const tmpPath = path.join(os.tmpdir(), tmpName);
                     await fs.promises.writeFile(tmpPath, bytes);
                     res.on('finish', () => fs.promises.unlink(tmpPath).catch(() => {}));
-                    return this.serveFileBytes(req, res, tmpPath, filePath);
+                    // The copy here is a moment old: its time says nothing about the file.
+                    return this.serveFileBytes(req, res, tmpPath, filePath, false);
                 } catch (remoteError: any) {
                     if (remoteError?.code === 'ENOENT') return res.status(404).json({ error: 'File not found' });
                     if (remoteError?.code === 'EISDIR') return res.status(400).json({ error: 'Path is a directory' });
@@ -40389,7 +40400,7 @@ ${memoryList}`;
     }
 
     /** Stream a file's bytes with the right content-type and Range support (shared by workspace + absolute-path routes). */
-    private serveFileBytes(req: express.Request, res: express.Response, fullPath: string, namePath: string) {
+    private serveFileBytes(req: express.Request, res: express.Response, fullPath: string, namePath: string, dated = true) {
         const ext = path.extname(namePath).toLowerCase();
         const mimeTypes: Record<string, string> = {
             // Images
@@ -40432,11 +40443,19 @@ ${memoryList}`;
             return;
         }
         const fileSize = stat.size;
+        const facts = dated ? fs.statSync(fullPath, { bigint: true }) : undefined;
+        if (facts) {
+            for (const [name, value] of Object.entries(validatorHeaders(facts))) res.setHeader(name, value);
+            if (notModified(req.headers, facts)) {
+                res.status(304).end();
+                return;
+            }
+        }
 
         // Support Range requests for PDF.js and media streaming
         res.setHeader('Accept-Ranges', 'bytes');
 
-        const range = req.headers.range;
+        const range = !facts || rangeStands(req.headers, facts) ? req.headers.range : undefined;
         if (range) {
             const parts = range.replace(/bytes=/, '').split('-');
             const start = parseInt(parts[0], 10);

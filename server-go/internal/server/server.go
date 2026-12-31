@@ -128,6 +128,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/promptopt"
 	"github.com/yetone/alma/server-go/internal/prompts"
 	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/quotas"
 	"github.com/yetone/alma/server-go/internal/proxy"
 	"github.com/yetone/alma/server-go/internal/ptchost"
 	"github.com/yetone/alma/server-go/internal/ptcstats"
@@ -253,6 +254,7 @@ type Server struct {
 	ACP           *acphost.Host                   // nil while Node owns the ACP agents (B102)
 	Relay         *mobilerelay.Runtime            // nil while Node owns the mobile relay connection
 	RelaySync     *mobilerelay.Syncer             // G37: the relay settings applied in Go; nil while Node computes them
+	RelayRenew    *mobilerelay.Renewer            // keeps the Alma account's relay sign-in alive (relay.go)
 	Push          *mobilepush.Sender              // G37b: the phone pushes Go sends (push.go); nil while they are Node's
 	RelayOAuth    *mobilerelay.OAuth              // the relay sign-in flow (B80); nil while Node owns it
 	TeamHost      *teamhost.Runtime               // nil while Node owns the team listener and relay
@@ -305,6 +307,7 @@ type Server struct {
 	termWS        *terminal.WS
 	herdrRem      *herdrremote.Service // /api/herdr-remote/ (its HTTP route is in the registry; the socket is matched below)
 	herdrSvc      *herdr.Service       // /api/herdr/ file routes, and /ws/herdr while Node is idle (G57)
+	quotasSvc     *quotas.Service      // /api/quotas/* and local coding-agent quota snapshots for Herdr failover
 	Cards         *cards.Service       // shareable artifact cards (/api/cards/*)
 	herdrRT       *herdr.Runtime       // G136: herdr on Go (ALMA_GO_HERDR=1)
 	su            selfUpdateState      // G182: the self-updater in Go
@@ -1034,7 +1037,7 @@ func New(cfg Config) *Server {
 	threadlabels.Register(r, s.DB, s.settingsChannel())
 	ths := &threadshttp.Service{DB: s.DB, ThreadSync: s.Bridge.ThreadSync, Node: s.Bridge.ThreadsRT, NodeLong: s.Bridge.ThreadsRTLong, Tasks: s.agentTasks,
 		DataDir: s.cfg.DataDir, PublicPort: s.cfg.PublicPort, Production: childEnvValue(s.cfg.Child.Env, "NODE_ENV") == "production",
-		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add}
+		ThreadBotAuthor: s.botAuthorForThread, BotAuthorByID: s.botAuthorByID, SideChatCreated: s.sideChats.Add}
 	ths.SnapshotWidget = func(ctx context.Context, threadID, existingID, filePath, title, desc string, assets []string) (string, int, string, string, string, error) {
 		if s.Cards == nil {
 			return "", 0, "", "", "", errors.New("cards service unavailable")
@@ -1076,6 +1079,9 @@ func New(cfg Config) *Server {
 			ths.CompactManual = s.compactManualGo // G454
 		}
 		ths.BusyIDs = s.Threads.BusyIDs       // B29: batch delete
+		ths.StopNodeLess = func(id string) bool {
+			return s.Threads.HasNodeLessTurn(id) && s.Threads.Stop(id)
+		}
 		ths.BeginWrite = s.Threads.BeginWrite // B30: the notice row
 		ths.NodeIdle = func() bool { return s.Bridge.Idle != nil && s.Bridge.Idle() }
 		// B26: GET while a Go turn generates. G27: also while the idle
@@ -1591,6 +1597,7 @@ func New(cfg Config) *Server {
 		if relaySyncOn(r) {
 			s.RelaySync = s.newRelaySyncer(cfg.PublicPort) // G37: relay.go
 		}
+		s.RelayRenew = s.newRelayRenewer()
 	}
 	// B19: Node's TelegramBot keeps its brain; its Bot API requests and its
 	// getUpdates poll run here (the wire is served only while the group is on).
@@ -1762,6 +1769,7 @@ func New(cfg Config) *Server {
 		},
 		Firewall: s.relayFirewall(), // B96 (G37: Go's LAN direct)
 		Sync:     s.relaySyncFunc(), // G37
+		SignIn:   s.relaySignIn(),
 	})
 	skillspath.Register(r)
 	pluginspath.Register(r)
@@ -1904,7 +1912,8 @@ func New(cfg Config) *Server {
 	claudeSvc.Register(r)
 	acpSvc := &acproutes.Service{Host: acpsession.DefaultHost()}
 	acpSvc.Register(r) // G186
-	s.quotas(claudeSvc, acpSvc).Register(r)
+	s.quotasSvc = s.quotas(claudeSvc, acpSvc)
+	s.quotasSvc.Register(r)
 	copilotSvc := &copilot.Service{DataDir: s.cfg.DataDir, DB: s.DB}
 	if r.Enabled(copilot.Group) {
 		s.Copilot = copilotSvc
@@ -2037,6 +2046,13 @@ func New(cfg Config) *Server {
 			}
 			if s.Approvals != nil && !toolapproval.AutoApproveOn(previous) && toolapproval.AutoApproveOn(current) {
 				s.Approvals.ApproveWaiting()
+			}
+			// The default permission mode counts in every chat without one of
+			// its own (toolapproval's mode.go).
+			if s.Approvals != nil && toolapproval.DefaultModeOf(previous) != toolapproval.DefaultModeOf(current) {
+				s.Approvals.DefaultModeSet()
+			} else if s.Approvals != nil && toolapproval.AutoApproveOn(previous) != toolapproval.AutoApproveOn(current) {
+				s.Approvals.AutoApproveSet()
 			}
 		}
 	}
@@ -2928,6 +2944,7 @@ func (s *Server) Run(ctx context.Context) error {
 	threads.Run(ctx, s.Registry, s.Threads)
 	go s.Providers.Run(ctx)
 	go s.runRelaySync(ctx) // G37
+	go s.runRelayRenew(ctx)
 	go s.runMacNotify(ctx) // G38b
 	go func() {            // the models.dev (and AIHubMix) catalogs, as Node's startup prewarms them
 		if s.goReady(ctx) == nil {

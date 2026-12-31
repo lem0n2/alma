@@ -402,21 +402,23 @@ func channelPlatform(p string) bool {
 
 // skipsGlobally is shouldSkipApprovalGlobally: settings
 // security.autoApproveToolRequests === true.
-func skipsGlobally(db *sql.DB) bool {
+func skipsGlobally(db *sql.DB) bool { return AutoApproveOn(storedSettings(db)) }
+
+// storedSettings is the settings object in the database, nil without one.
+func storedSettings(db *sql.DB) *jsonx.Object {
+	if db == nil {
+		return nil
+	}
 	var data string
 	if err := db.QueryRow(`SELECT settings_data FROM app_settings WHERE id = 'default'`).Scan(&data); err != nil {
-		return false
+		return nil
 	}
 	v, err := jsonx.Parse([]byte(data))
 	if err != nil {
-		return false
+		return nil
 	}
-	s, ok := jsonx.AsObject(v)
-	if !ok {
-		return false
-	}
-	sec, ok := jsonx.AsObject(s.Val("security"))
-	return ok && sec.Val("autoApproveToolRequests") == true
+	s, _ := jsonx.AsObject(v)
+	return s
 }
 
 // skipsForTrustedWorkspace is shouldSkipApprovalForTrustedWorkspace: the
@@ -546,6 +548,10 @@ func (d *Dispatcher) Decide(in Input) (Decision, bool) {
 		return quick(true, "approved", "allow_once")
 	}
 	keys := policyKeys(in)
+	// A request of no chat has no mode of its own: the default is its mode.
+	if !hasTID && defaultMode(db) == ModeBypass {
+		return quick(true, "approved", "allow_once")
+	}
 	// The chat's own permission mode (mode.go), then what it was allowed.
 	if hasTID && d.modeAllows(db, tid, keys) {
 		return quick(true, "approved", "allow_once")
@@ -631,7 +637,7 @@ func (d *Dispatcher) GrantedThreads() []string {
 	set := map[string]bool{}
 	d.mu.Lock()
 	for k := range d.grants {
-		if id := grantThread(k); id != "" {
+		if id := grantThread(k); id != "" && k != askKey(id) {
 			set[id] = true
 		}
 	}
@@ -639,7 +645,7 @@ func (d *Dispatcher) GrantedThreads() []string {
 	if d.DB != nil {
 		if db := d.DB(); db != nil {
 			// A database without the table (an older Node made it) keeps none.
-			if rows, err := db.Query(`SELECT DISTINCT thread_id FROM tool_approval_grants`); err == nil {
+			if rows, err := db.Query(`SELECT DISTINCT thread_id FROM tool_approval_grants WHERE policy_key NOT LIKE 'mode:thread:%'`); err == nil {
 				defer rows.Close()
 				for rows.Next() {
 					var id string

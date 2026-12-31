@@ -65,42 +65,29 @@ func TestDeleteChild(t *testing.T) {
 // A stop still queued for the lead goes with the thread; one that couldn't be
 // deleted is told after all.
 func TestDeleteChildOwedStop(t *testing.T) {
-	r := newRig(t)
+	r := leadWithDoneChild(t)
 	h := &delHost{fake: r.f, err: errf(502, "busy")}
 	r.svc.o.Host = h
-	r.f.threads["a"] = &fakeThread{title: "Try a", state: "working"}
-	must(r.svc.StartLead(r.ctx, obj(t, `{"ref":"alma:lead1"}`)))
-	must(r.svc.Attach(r.ctx, obj(t, `{"lead":"alma:lead1","child":"alma:a"}`)))
+	queued := func() int {
+		r.svc.mu.Lock()
+		defer r.svc.mu.Unlock()
+		return len(r.svc.pending)
+	}
+	r.f.setLead(true, nil)
 	r.svc.Sweep(r.ctx)
-	r.f.mu.Lock()
-	r.f.leadBusy = true
-	r.f.threads["a"].state = "done"
-	r.f.mu.Unlock()
-	r.now.Add(60_000)
-	r.svc.Sweep(r.ctx)
-	r.svc.mu.Lock()
-	queued := len(r.svc.pending)
-	r.svc.mu.Unlock()
-	if queued != 1 {
-		t.Skip("the stop isn't queued in this rig")
+	if n := queued(); n != 1 {
+		t.Fatal("the stop isn't queued", n)
 	}
 	if _, err := r.svc.Delete(r.ctx, obj(t, `{"lead":"alma:lead1","child":"#1"}`)); err == nil {
 		t.Fatal("no error")
 	}
-	r.now.Add(60_000)
 	r.svc.Sweep(r.ctx)
-	r.svc.mu.Lock()
-	queued = len(r.svc.pending)
-	r.svc.mu.Unlock()
-	if queued != 1 {
-		t.Fatal("the stop of a thread that stayed was forgotten")
+	if n := queued(); n != 1 {
+		t.Fatal("the stop of a thread that stayed was forgotten", n)
 	}
 	h.err = nil
 	must(r.svc.Delete(r.ctx, obj(t, `{"lead":"alma:lead1","child":"#1"}`)))
-	r.f.mu.Lock()
-	r.f.leadBusy = false
-	r.f.mu.Unlock()
-	r.now.Add(60_000)
+	r.f.setLead(false, nil)
 	r.svc.Sweep(r.ctx)
 	if n := len(r.f.turns()); n != 0 {
 		t.Fatalf("the lead was told of a deleted thread: %d", n)
